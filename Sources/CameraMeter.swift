@@ -1,5 +1,6 @@
 import AVFoundation
 import Combine
+import simd
 
 /// Pilote la caméra arrière comme un « posemètre » d'écran :
 /// balance des blancs verrouillée sur 6500 K, exposition verrouillée,
@@ -10,12 +11,40 @@ final class CameraMeter: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     @Published var live: Reading?
     @Published var status = "Préparation de la caméra…"
     @Published var exposureLocked = false
+    @Published var raw: SIMD3<Double>?          // valeurs caméra linéaires, avant correction
+    @Published private(set) var isCalibrated = false
 
     private var device: AVCaptureDevice?
     private let queue = DispatchQueue(label: "calibre.video")
     private var smoothed: SIMD3<Double>?
     private var exposureFactor: Double = 0
     private var configured = false
+    private var matrix: simd_double3x3?
+
+    override init() {
+        super.init()
+        if let a = UserDefaults.standard.array(forKey: "calMatrix") as? [Double], a.count == 9 {
+            matrix = simd_double3x3(columns: (SIMD3(a[0], a[1], a[2]),
+                                              SIMD3(a[3], a[4], a[5]),
+                                              SIMD3(a[6], a[7], a[8])))
+            isCalibrated = true
+        }
+    }
+
+    /// Enregistre (ou supprime) la correction de la caméra. La luminosité de référence
+    /// change d'unité, elle est donc remise à zéro.
+    func setCalibration(_ m: simd_double3x3?) {
+        queue.async { self.matrix = m }
+        let d = UserDefaults.standard
+        if let m {
+            let cols = [m.columns.0, m.columns.1, m.columns.2]
+            d.set(cols.flatMap { [$0.x, $0.y, $0.z] }, forKey: "calMatrix")
+        } else {
+            d.removeObject(forKey: "calMatrix")
+        }
+        d.set(0.0, forKey: "refLum")
+        isCalibrated = m != nil
+    }
 
     func start() {
         switch AVCaptureDevice.authorizationStatus(for: .video) {
@@ -145,7 +174,10 @@ final class CameraMeter: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         let cur = SIMD3(r / n, g / n, b / n)
         let s = smoothed.map { $0 * 0.85 + cur * 0.15 } ?? cur
         smoothed = s
-        let reading = ColorMath.reading(linear: s, exposureFactor: exposureFactor, clipped: clip / n > 0.02)
-        DispatchQueue.main.async { self.live = reading }
+        let reading = ColorMath.reading(linear: s, matrix: matrix, exposureFactor: exposureFactor, clipped: clip / n > 0.02)
+        DispatchQueue.main.async {
+            self.live = reading
+            self.raw = s
+        }
     }
 }

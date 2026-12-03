@@ -1,4 +1,5 @@
 import Foundation
+import simd
 
 /// Une mesure tirée d'une image de la caméra.
 struct Reading {
@@ -56,8 +57,22 @@ enum ColorMath {
         return v >= vt ? d : -d
     }
 
-    static func reading(linear l: SIMD3<Double>, exposureFactor f: Double, clipped: Bool) -> Reading? {
-        let X = xyz(l)
+    /// Colonnes = XYZ des primaires sRGB pleines (blanc D65 de luminance 1).
+    static let srgbPrimaries = simd_double3x3(columns: (
+        SIMD3(0.4124564, 0.2126729, 0.0193339),
+        SIMD3(0.3575761, 0.7151522, 0.1191920),
+        SIMD3(0.1804375, 0.0721750, 0.9503041)))
+
+    /// Matrice caméra -> XYZ calculée à partir des mesures des patchs rouge, vert et bleu
+    /// affichés par un écran de référence fidèle au sRGB.
+    static func calibrationMatrix(r: SIMD3<Double>, g: SIMD3<Double>, b: SIMD3<Double>) -> simd_double3x3? {
+        let c = simd_double3x3(columns: (r, g, b))
+        guard abs(c.determinant) > 1e-12 else { return nil }
+        return srgbPrimaries * c.inverse
+    }
+
+    static func reading(linear l: SIMD3<Double>, matrix: simd_double3x3? = nil, exposureFactor f: Double, clipped: Bool) -> Reading? {
+        let X = matrix.map { $0 * l } ?? xyz(l)
         let s = X.x + X.y + X.z
         guard s > 1e-6 else { return nil }
         let x = X.x / s, y = X.y / s
