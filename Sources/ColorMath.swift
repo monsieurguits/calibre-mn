@@ -71,6 +71,21 @@ enum ColorMath {
         return srgbPrimaries * c.inverse
     }
 
+    /// Moindres carrés sur rouge, vert, bleu et blanc : M = (Σ t·cᵀ)(Σ c·cᵀ)⁻¹.
+    static func calibrationMatrix(r: SIMD3<Double>, g: SIMD3<Double>, b: SIMD3<Double>, w: SIMD3<Double>) -> simd_double3x3? {
+        let p = srgbPrimaries
+        let pairs = [(p.columns.0, r), (p.columns.1, g), (p.columns.2, b),
+                     (p.columns.0 + p.columns.1 + p.columns.2, w)]
+        var a = simd_double3x3(0)
+        var bb = simd_double3x3(0)
+        for (t, c) in pairs {
+            a += simd_double3x3(columns: (t * c.x, t * c.y, t * c.z))
+            bb += simd_double3x3(columns: (c * c.x, c * c.y, c * c.z))
+        }
+        guard abs(bb.determinant) > 1e-15 else { return nil }
+        return a * bb.inverse
+    }
+
     static func reading(linear l: SIMD3<Double>, matrix: simd_double3x3? = nil, exposureFactor f: Double, clipped: Bool) -> Reading? {
         let X = matrix.map { $0 * l } ?? xyz(l)
         let s = X.x + X.y + X.z

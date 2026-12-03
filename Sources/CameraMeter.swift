@@ -20,6 +20,26 @@ final class CameraMeter: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     private var exposureFactor: Double = 0
     private var configured = false
     private var matrix: simd_double3x3?
+    private var sampling = false
+    private var acc = SIMD3<Double>(repeating: 0)
+    private var accN = 0
+    private var accClip = false
+
+    /// Mesure propre : attend que l'image se stabilise, puis moyenne les images brutes pendant 1 s.
+    func sample(completion: @escaping (SIMD3<Double>?, Bool) -> Void) {
+        queue.asyncAfter(deadline: .now() + 0.8) {
+            self.acc = SIMD3(repeating: 0)
+            self.accN = 0
+            self.accClip = false
+            self.sampling = true
+            self.queue.asyncAfter(deadline: .now() + 1.0) {
+                self.sampling = false
+                let r: SIMD3<Double>? = self.accN > 0 ? self.acc / Double(self.accN) : nil
+                let c = self.accClip
+                DispatchQueue.main.async { completion(r, c) }
+            }
+        }
+    }
 
     override init() {
         super.init()
@@ -88,6 +108,14 @@ final class CameraMeter: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
                 try dev.lockForConfiguration()
                 if dev.activeFormat.supportedColorSpaces.contains(.sRGB) {
                     dev.activeColorSpace = .sRGB
+                }
+                // Courbe de tons identique sur toute l'image, sans HDR vidéo.
+                if dev.activeFormat.isGlobalToneMappingSupported {
+                    dev.isGlobalToneMappingEnabled = true
+                }
+                if dev.activeFormat.isVideoHDRSupported {
+                    dev.automaticallyAdjustsVideoHDREnabled = false
+                    dev.isVideoHDREnabled = false
                 }
                 if dev.isLockingFocusWithCustomLensPositionSupported {
                     dev.setFocusModeLocked(lensPosition: 1.0, completionHandler: nil)
@@ -172,6 +200,11 @@ final class CameraMeter: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         guard n > 0 else { return }
 
         let cur = SIMD3(r / n, g / n, b / n)
+        if sampling {
+            acc += cur
+            accN += 1
+            if clip / n > 0.02 { accClip = true }
+        }
         let s = smoothed.map { $0 * 0.85 + cur * 0.15 } ?? cur
         smoothed = s
         let reading = ColorMath.reading(linear: s, matrix: matrix, exposureFactor: exposureFactor, clipped: clip / n > 0.02)

@@ -201,6 +201,8 @@ struct CalibrationView: View {
     @EnvironmentObject var meter: CameraMeter
     @State private var samples: [Int: SIMD3<Double>] = [:]
     @State private var result: String?
+    @State private var measuring: Int?
+    @State private var clipped = false
 
     private let patches: [(String, Color)] = [("Blanc 255", .white), ("Rouge", .red), ("Vert", .green), ("Bleu", .blue)]
 
@@ -219,7 +221,7 @@ struct CalibrationView: View {
                         Text("1. Coupez True Tone et la luminosité automatique. Profil couleur : celui par défaut de l'écran intégré.")
                         Text("2. Ouvrez la page de mires sur l'écran intégré, onglet Patchs de mesure, et affichez Blanc 255 en plein écran.")
                         Text("3. Posez l'iPhone à plat contre l'écran, au centre, puis verrouillez l'exposition (bouton en bas).")
-                        Text("4. Mesurez le blanc. Sans bouger l'iPhone, appuyez sur la flèche droite du clavier pour passer au rouge, au vert puis au bleu, et mesurez chacun.")
+                        Text("4. Mesurez le blanc. Sans bouger l'iPhone, appuyez sur la flèche droite du clavier pour passer au rouge, au vert puis au bleu, et mesurez chacun. Chaque mesure dure 2 secondes : ne bougez pas.")
                         Text("5. Touchez Calculer l'étalonnage.")
                     }
                     .font(.callout)
@@ -231,14 +233,21 @@ struct CalibrationView: View {
                                 .overlay(Circle().stroke(Color.gray, lineWidth: 1))
                             Text(patches[i].0)
                             Spacer()
-                            if samples[i] != nil {
+                            if measuring == i {
+                                ProgressView()
+                            } else if samples[i] != nil {
                                 Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
                             }
                             Button("Mesurer") {
-                                if let r = meter.raw { samples[i] = r }
+                                measuring = i
+                                meter.sample { r, c in
+                                    if let r { samples[i] = r }
+                                    if c { clipped = true }
+                                    measuring = nil
+                                }
                             }
                             .buttonStyle(.bordered)
-                            .disabled(!meter.exposureLocked)
+                            .disabled(!meter.exposureLocked || measuring != nil)
                         }
                         .frame(minHeight: 44)
                     }
@@ -247,6 +256,7 @@ struct CalibrationView: View {
                         meter.lockExposure()
                         samples = [:]
                         result = nil
+                        clipped = false
                     } label: {
                         Text("Verrouiller l'exposition (sur le blanc)").frame(maxWidth: .infinity)
                     }
@@ -260,7 +270,7 @@ struct CalibrationView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
-                    .disabled(samples.count < 4)
+                    .disabled(samples.count < 4 || measuring != nil)
 
                     if let result {
                         Text(result).font(.callout)
@@ -283,21 +293,22 @@ struct CalibrationView: View {
     }
 
     private func compute() {
-        guard let w = samples[0], let r = samples[1], let g = samples[2], let b = samples[3],
-              let m = ColorMath.calibrationMatrix(r: r, g: g, b: b) else {
-            result = "Calcul impossible : refaites les quatre mesures."
+        guard let w = samples[0], let r = samples[1], let g = samples[2], let b = samples[3] else { return }
+        if clipped {
+            result = "Une mesure était saturée. Baissez la luminosité du MacBook, reverrouillez l'exposition et recommencez."
             return
         }
         // Sur un écran sain, blanc = rouge + vert + bleu (même exposition).
         let additivity = simd_length(w - (r + g + b)) / max(simd_length(w), 1e-9) * 100
-        guard additivity < 15 else {
-            result = String(format: "Mesures incohérentes (écart %.0f %%). L'iPhone a bougé, l'exposition a changé ou True Tone est actif. Recommencez.", additivity)
+        guard additivity < 35, let m = ColorMath.calibrationMatrix(r: r, g: g, b: b, w: w) else {
+            result = String(format: "Mesures incohérentes (écart %.0f %%). Vérifiez que la couleur change bien sur le MacBook à chaque flèche, que l'iPhone ne bouge pas et que True Tone est coupé. Recommencez.", additivity)
             return
         }
         meter.setCalibration(m)
         let check = ColorMath.reading(linear: w, matrix: m, exposureFactor: 0, clipped: false)
         let k = Int((check?.cct ?? 0).rounded())
-        result = String(format: "Étalonnage enregistré. Contrôle : le blanc de référence se lit maintenant à %ld K (cible 6500 K), cohérence des mesures %.0f %%.", k, 100 - additivity)
+        let quality = additivity < 10 ? "excellente" : additivity < 20 ? "bonne" : "moyenne : refaites-la si possible"
+        result = String(format: "Étalonnage enregistré. Cohérence des mesures %@ (écart %.0f %%). Contrôle : le blanc de référence se lit à %ld K (cible 6500 K).", quality, additivity, k)
     }
 }
 
